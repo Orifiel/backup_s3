@@ -1,6 +1,6 @@
 ---
 # Ansible + AWS CLI; mantém seleção, evidências e artefatos da versão anterior.
-- name: Recuperar objetos S3 — versão compacta
+- name: Recuperar objetos S3 — versão compactaa
   hosts: localhost
   connection: local
   gather_facts: false
