@@ -1,6 +1,6 @@
 ---
 # Ansible + AWS CLI; mantém seleção, evidências e artefatos da versão anterior.
-- name: Recuperar objetos S3 — versão compactaa
+- name: Recuperar objetos S3 — versão compacta
   hosts: localhost
   connection: local
   gather_facts: false
@@ -10,6 +10,37 @@
 
   vars:
     aws_cli_binary: aws
+    # Valores derivados preservam as extra vars originais do Job Template.
+    restore_prefixes: "{{ prefixes.split(',') | map('trim') | list if prefixes is string else prefixes | list }}"
+    restore_object_keys: "{{ object_keys.split(',') | map('trim') | list if object_keys is string else object_keys | default([]) | list }}"
+    restore_simple_names: "{{ restore_object_keys | reject('match', '^s3://') | unique | list }}"
+    restore_exact_keys: "{{ restore_object_keys | select('match', '^s3://') | map('regex_replace', '^s3://' ~ (bucket | regex_escape) ~ '/', '') | list }}"
+    restore_name_prefixes: "{{ restore_prefixes | map('regex_replace', '([^/])$', '\\1/') | unique | list }}"
+    restore_recovered_items: |-
+      {{ restore_report | selectattr('restore_confirmed', 'equalto', true)
+         | map(attribute='object_key') | list }}
+    restore_already_available_items: |-
+      {{ restore_report | selectattr('previous_status', 'equalto', 'AVAILABLE')
+         | selectattr('current_status', 'equalto', 'AVAILABLE')
+         | selectattr('selected_for_restore', 'equalto', false)
+         | map(attribute='object_key') | list }}
+    restore_summary: |-
+      {{ 'Restauração concluída com sucesso. Os itens já estão disponíveis.'
+         if restore_recovered_items | length > 0
+         else 'Nenhuma restauração necessária. Os arquivos já existem e estão disponíveis.'
+         if restore_report | length > 0 and restore_report | rejectattr('current_status', 'equalto', 'AVAILABLE') | list | length == 0
+         else 'Nenhum arquivo recuperado. Consulte o relatório de status dos objetos.' }}
+    restore_notification_message: |-
+      {{ restore_summary }}
+      Bucket: {{ bucket }}
+      Itens recuperados nesta execução ({{ restore_recovered_items | length }}):
+      {% for key in restore_recovered_items %}
+      - s3://{{ bucket }}/{{ key }}
+      {% endfor %}
+      Arquivos que já estavam disponíveis e não precisaram de restauração ({{ restore_already_available_items | length }}):
+      {% for key in restore_already_available_items %}
+      - s3://{{ bucket }}/{{ key }}
+      {% endfor %}
     restore_epoch: 1970-01-01T00:00:00+0000
     restore_current_state: |-
       {%- set ns = namespace(value={}) -%}
@@ -34,10 +65,17 @@
           - '''..'' not in bucket and ''.-'' not in bucket and ''-.'' not in bucket'
           - bucket is not match('^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
           - prefixes is defined
-          - prefixes is sequence and prefixes is not string and prefixes is not mapping
+          - prefixes is string or (prefixes is sequence and prefixes is not mapping)
           - prefixes | length > 0
-          - prefixes | select('string') | list | length == prefixes | length
-        fail_msg: Informe bucket válido e prefixes como lista não vazia de textos.
+          - prefixes is string or prefixes | select('string') | list | length == prefixes | length
+        fail_msg: Informe bucket válido e prefixes como texto separado por vírgulas ou lista não vazia de textos.
+
+    - name: Rejeitar prefixos vazios na entrada textual
+      ansible.builtin.assert:
+        that:
+          - restore_prefixes | reject('equalto', '') | list | length == restore_prefixes | length
+        fail_msg: Informe ao menos um prefixo e não deixe valores vazios entre vírgulas.
+      when: prefixes is string
     
     - name: Validar tipos opcionais sem exigir sua presença
       ansible.builtin.assert:
@@ -45,57 +83,58 @@
           - skip_versioning_check is not defined or skip_versioning_check is boolean
           - date_from is not defined or date_from is string
           - date_to is not defined or date_to is string
-          - object_keys is not defined or (object_keys is sequence and object_keys is not string and object_keys is not
-            mapping)
+          - object_keys is not defined or object_keys is string or (object_keys is sequence and object_keys is not mapping)
           - object_keys is not defined or object_keys | length > 0
           - version_retention_days is integer and version_retention_days is not boolean
           - version_retention_days | int > 0
         fail_msg: Confira os tipos dos campos opcionais; omita os campos não utilizados.
     
-    - name: Validar prefixos e nomes solicitados
-      no_log: true
+    - name: Validar prefixos normalizados
       ansible.builtin.assert:
         that:
-          - prefixes | reject('equalto', '') | map('trim') | reject('equalto', '') | list | length == prefixes | reject('equalto',
-            '') | list | length
-          - object_keys is not defined or object_keys | select('string') | list | length == object_keys | length
-          - object_keys is not defined or object_keys | map('trim') | reject('equalto', '') | list | length == object_keys
-            | length
-          - object_keys is not defined or object_keys | reject('match', '^s3://') | list | length == 0 or (prefixes |
-            length == 1 and object_keys | reject('match', '^s3://') | select('search', '/') | list | length == 0)
-        fail_msg: Use prefixos válidos e nomes simples com um prefixo, ou URIs S3 completas.
-    
-    - name: Normalizar arquivos e inicializar estado
+          - restore_prefixes | reject('equalto', '') | map('trim') | reject('equalto', '') | list | length == restore_prefixes | reject('equalto', '') | list | length
+        fail_msg: Os prefixos não podem conter somente espaços.
+        quiet: true
+
+    - name: Validar tipos dos arquivos solicitados
+      ansible.builtin.assert:
+        that:
+          - restore_object_keys | select('string') | list | length == restore_object_keys | length
+        fail_msg: object_keys deve conter apenas textos, como nomes de arquivos ou URIs S3 completas.
+        quiet: true
+
+    - name: Validar nomes de arquivos não vazios
+      ansible.builtin.assert:
+        that:
+          - restore_object_keys | map('trim') | reject('equalto', '') | list | length == restore_object_keys | length
+        fail_msg: object_keys contém um nome vazio; confira espaços e vírgulas sem arquivo.
+        quiet: true
+
+    - name: Validar associação dos arquivos aos prefixos
+      ansible.builtin.assert:
+        that:
+          - restore_object_keys | reject('match', '^s3://') | select('search', '/') | list | length == 0
+        fail_msg: >-
+          Informe nomes simples, sem /, para procurar em todos os prefixos,
+          ou URIs S3 completas para indicar uma chave exata.
+        quiet: true
+
+    - name: Validar URIs exatas e pertencimento aos prefixos
+      ansible.builtin.assert:
+        that:
+          - restore_object_keys | select('match', '^s3://') | reject('match', restore_uri_pattern) | list | length == 0
+        fail_msg: As URIs devem apontar para arquivos do bucket dentro dos prefixos informados.
+        quiet: true
+      vars:
+        restore_uri_pattern: "{{ '^s3://' ~ (bucket | regex_escape) ~ '/(?=.+$)(' ~ (restore_prefixes | map('regex_escape') | join('|')) ~ ')' }}"
+
+    - name: Preparar seleção e estado da execução
       no_log: true
       ansible.builtin.set_fact:
-        restore_object_uris: |-
-          {%- set ns = namespace(value=[]) -%}
-          {%- for item in object_keys | default([]) -%}
-          {%- set ns.value = ns.value + [item if item.startswith('s3://')
-                       else 's3://' ~ bucket ~ '/' ~ prefixes[0] ~ item] -%}
-          {%- endfor -%}
-          {{ ns.value }}
+        restore_requested: "{{ (restore_name_prefixes | product(restore_simple_names) | map('join') | list + restore_exact_keys) | unique | list }}"
         restore_dates: {}
         restore_query_prefixes: []
-        restore_report: []
-    
-    - name: Validar URIs exatas e pertencimento aos prefixos
-      no_log: true
-      ansible.builtin.assert:
-        that:
-          - item is match('^s3://' ~ (bucket | regex_escape) ~ '/.+$')
-          - item is match('^s3://' ~ (bucket | regex_escape) ~ '/(' ~ (prefixes | map('regex_escape') | join('|')) ~
-            ')')
-        fail_msg: object_keys deve conter URIs do bucket dentro dos prefixos informados.
-      loop: "{{ restore_object_uris }}"
-    
-    - name: Normalizar chaves solicitadas
-      no_log: true
-      ansible.builtin.set_fact:
-        restore_requested: >-
-          {{ restore_object_uris | map('regex_replace', '^s3://' ~ (bucket | regex_escape) ~ '/', '') | unique | list
-          }}
-    
+
     - name: Validar formato das datas opcionais com fuso explícito
       ansible.builtin.assert:
         that:
@@ -150,7 +189,7 @@
     - name: Excluir consultas de prefixos já cobertos por um prefixo anterior
       ansible.builtin.set_fact:
         restore_query_prefixes: "{{ restore_query_prefixes + [item] }}"
-      loop: "{{ prefixes | unique | sort }}"
+      loop: "{{ restore_prefixes | unique | sort }}"
       when: restore_query_prefixes | length == 0 or item is not match('^(' ~ (restore_query_prefixes | map('regex_escape')
         | join('|')) ~ ')')
     
@@ -187,6 +226,22 @@
       vars:
         restore_source: "{{ restore_listing_before }}"
    
+    - name: Exigir que cada nome simples exista em algum prefixo
+      ansible.builtin.assert:
+        that:
+          - restore_before.keys() | intersect(restore_name_prefixes | product([item]) | map('join') | list) | length > 0
+        fail_msg: Um arquivo solicitado não foi encontrado em nenhum dos prefixos informados.
+        quiet: true
+      loop: "{{ restore_simple_names }}"
+      loop_control:
+        label: arquivo solicitado
+
+    - name: Manter no relatório as combinações encontradas e as URIs exatas
+      no_log: true
+      ansible.builtin.set_fact:
+        restore_requested: "{{ restore_requested | intersect(restore_before.keys() | list) | union(restore_exact_keys) | list }}"
+      when: object_keys is defined
+
     - name: Selecionar somente marcadores atuais dentro do intervalo
       no_log: true
       ansible.builtin.set_fact:
@@ -277,42 +332,6 @@
         data:
           s3_restore_report: "{{ restore_report }}"
         per_host: false
-   
-    - name: Reunir itens recuperados e itens que já estavam disponíveis
-      no_log: true
-      ansible.builtin.set_fact:
-        restore_recovered_items: |-
-          {{ restore_report | selectattr('restore_confirmed', 'equalto', true)
-             | map(attribute='object_key') | list }}
-        restore_already_available_items: |-
-          {{ restore_report | selectattr('previous_status', 'equalto', 'AVAILABLE')
-             | selectattr('current_status', 'equalto', 'AVAILABLE')
-             | selectattr('selected_for_restore', 'equalto', false)
-             | map(attribute='object_key') | list }}
-   
-    - name: Definir mensagem de conclusão para terminal e notificações
-      ansible.builtin.set_fact:
-        restore_summary: |-
-          {{ 'Restauração concluída com sucesso. Os itens já estão disponíveis.'
-             if restore_recovered_items | length > 0
-             else 'Nenhuma restauração necessária. Os arquivos já existem e estão disponíveis.'
-             if restore_report | length > 0 and restore_report | rejectattr('current_status', 'equalto', 'AVAILABLE') | list | length == 0
-             else 'Nenhum arquivo recuperado. Consulte o relatório de status dos objetos.' }}
-   
-    - name: Preparar mensagem para chat ou email
-      no_log: true
-      ansible.builtin.set_fact:
-        restore_notification_message: |-
-          {{ restore_summary }}
-          Bucket: {{ bucket }}
-          Itens recuperados nesta execução ({{ restore_recovered_items | length }}):
-          {% for key in restore_recovered_items %}
-          - s3://{{ bucket }}/{{ key }}
-          {% endfor %}
-          Arquivos que já estavam disponíveis e não precisaram de restauração ({{ restore_already_available_items | length }}):
-          {% for key in restore_already_available_items %}
-          - s3://{{ bucket }}/{{ key }}
-          {% endfor %}
    
     - name: Confirmar que todos os candidatos foram restaurados e os comandos concluíram
       ansible.builtin.assert:
