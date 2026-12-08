@@ -1,7 +1,7 @@
 ---
 bucket: "s3-demo-cleiton"
 prefixes: Teste, Cleiton, Nicolas
-object_keys: files01.txt, files06.txt, files100.txt
+#object_keys: files01.txt, files06.txt, files100.txt
 #date_from: "2026-12-05T00:12:00-03:00" 
 #date_to: "2026-12-07T23:59:59-03:00"
 version_retention_days: 10
