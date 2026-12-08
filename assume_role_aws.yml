@@ -1,0 +1,42 @@
+--- 
+aws_region: "sa-east-1"
+iam_role_name: "itau-abc-xxxxxx-xxxxxx
+iam_role_arn: "arn:aws:iam::{{ aws_account_id }}:role/{{ iam_role_name }}"
+session_name: "xxxxxxxx-ssm-session"
+sts_duration_seconds: 3600
+
+## assume role 
+
+--- 
+- name: Assume Role via STS
+  block:
+    - name: Executar STS AssumeRole
+      amazon.aws.sts_assume_role:
+        role_arn: "{{ iam_role_arn }}"
+        role_session_name: "{{ session_name }}"
+        duration_seconds: "{{ sts_duration_seconds }}"
+      register: assumed_role
+      no_log: true
+
+  rescue:
+    - name: Exibir erro do AssumeRole
+      ansible.builtin.fail:
+        msg: "Falha ao assumir role '{{ iam_role_arn }}': {{ ansible_failed_result.msg }}"
+
+- name: Montar dicionario de credenciais para uso via environment
+  ansible.builtin.set_fact:
+    aws_env:
+      AWS_ACCESS_KEY_ID: "{{ assumed_role.sts_creds.access_key }}"
+      AWS_SECRET_ACCESS_KEY: "{{ assumed_role.sts_creds.secret_key }}"
+      AWS_SESSION_TOKEN: "{{ assumed_role.sts_creds.session_token }}"
+      AWS_DEFAULT_REGION: "{{ aws_region }}"
+  no_log: true
+
+
+#[windows:vars]
+#ansible_connection=psrp
+#ansible_psrp_protocol=https
+#ansible_psrp_port=5986
+#ansible_psrp_auth=negotiate
+#ansible_user=Administrator
+#ansible_password=YourPasswordHere

@@ -1,0 +1,108 @@
+---
+- name: Validar evento e executar restauração S3
+  hosts: localhost
+  connection: local
+  gather_facts: false
+
+  vars:
+    restore_python: "{{ ansible_playbook_python }}"
+  
+    restore_project_dir: "{{ playbook_dir }}"
+
+    restore_entrypoint: script_restore.py
+
+  tasks:
+    - name: Validar campos obrigatórios
+      ansible.builtin.assert:
+        that:
+          - bucket is defined
+          - bucket is string
+          - bucket | trim | length > 0
+          - bucket == bucket | trim
+          - bucket is match('^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$')
+          - prefixes is defined
+          - prefixes is sequence and prefixes is not string and prefixes is not mapping
+          - prefixes | length > 0
+          - prefixes | select('string') | list | length == prefixes | length
+        fail_msg: Informe bucket válido e prefixes como lista não vazia de textos.
+
+    - name: Validar cada prefixo
+      ansible.builtin.assert:
+        that:
+          - item | trim | length > 0
+        fail_msg: Prefixos não podem ser vazios.
+      loop: "{{ prefixes }}"
+
+    - name: Validar tipos dos campos opcionais
+      ansible.builtin.assert:
+        that:
+          - skip_versioning_check is not defined or skip_versioning_check is boolean
+          - date_from is not defined or date_from is string
+          - date_to is not defined or date_to is string
+          - object_keys is not defined or (object_keys is sequence and object_keys is not string and object_keys is not mapping)
+        fail_msg: Confira os tipos de date_from, date_to, object_keys e skip_versioning_check.
+
+    - name: Validar chaves de objetos
+      ansible.builtin.assert:
+        that:
+          - item is string
+          - item is match('^s3://' ~ (bucket | regex_escape) ~ '/.+$')
+        fail_msg: Cada object_key deve ser uma URI S3 do bucket informado.
+      loop: "{{ object_keys | default([]) }}"
+
+    - name: Montar evento interno a partir das variáveis do Job Template
+      ansible.builtin.set_fact:
+        restore_payload: >-
+          {{ {'bucket': bucket, 'prefixes': prefixes}
+             | combine({'date_from': date_from} if date_from is defined else {})
+             | combine({'date_to': date_to} if date_to is defined else {})
+             | combine({'object_keys': object_keys} if object_keys is defined else {})
+             | combine({'skip_versioning_check': skip_versioning_check} if skip_versioning_check is defined else {}) }}
+
+    - name: Validar datas ISO-8601 e intervalo
+      ansible.builtin.command:
+        argv:
+          - "{{ restore_python }}"
+          - -c
+          - |
+            import json, sys
+            from datetime import datetime
+            event = json.load(sys.stdin)
+            dates = {k: datetime.fromisoformat(event[k].replace('Z', '+00:00'))
+                     for k in ('date_from', 'date_to') if k in event}
+            if len(dates) == 2:
+                if (dates['date_from'].tzinfo is None) != (dates['date_to'].tzinfo is None):
+                    raise ValueError('Informe ambas as datas com fuso ou ambas sem fuso')
+                if dates['date_from'] > dates['date_to']:
+                    raise ValueError('date_from deve ser menor ou igual a date_to')
+        stdin: "{{ restore_payload | to_json }}"
+      changed_when: false
+      check_mode: false
+
+    - name: Executar script Python
+      ansible.builtin.command:
+        argv:
+          - "{{ restore_python }}"
+          - -c
+          - |
+            import importlib.util, json, pathlib, sys
+            from contextlib import redirect_stdout
+            event = json.load(sys.stdin)
+            path = pathlib.Path(sys.argv[1]).resolve(strict=True)
+            sys.path.insert(0, str(path.parent))
+            with redirect_stdout(sys.stderr):
+                spec = importlib.util.spec_from_file_location('client_restore', path)
+                module = importlib.util.module_from_spec(spec)
+                spec.loader.exec_module(module)
+                result = module.lambda_handler(event, None)
+            print(json.dumps(result))
+          - "{{ restore_project_dir }}/{{ restore_entrypoint }}"
+        stdin: "{{ restore_payload | to_json }}"
+      register: restore_execution
+      changed_when: true
+      when: not ansible_check_mode
+
+    - name: Retornar resultado
+      ansible.builtin.debug:
+        msg: "{{ restore_execution.stdout | from_json }}"
+      when: not ansible_check_mode

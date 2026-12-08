@@ -1,0 +1,355 @@
+---
+# Ansible + AWS CLI; mantém seleção, evidências e artefatos da versão anterior.
+- name: Recuperar objetos S3 — versão compacta
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  environment:
+    AWS_PAGER: ''
+    AWS_CLI_AUTO_PROMPT: 'off'
+
+  vars:
+    aws_cli_binary: aws
+    restore_epoch: 1970-01-01T00:00:00+0000
+    restore_current_state: |-
+      {%- set ns = namespace(value={}) -%}
+      {%- for group, status in [('Versions', 'AVAILABLE'), ('DeleteMarkers', 'DELETE_MARKER')] -%}
+      {%- for result in restore_source.results -%}
+      {%- for item in (result.stdout | from_json).get(group, []) if item.IsLatest -%}
+      {%- if object_keys is not defined or item.Key in restore_requested -%}
+      {%- set ns.value = ns.value | combine({item.Key: item | combine({'status': status})}) -%}
+      {%- endif -%}
+      {%- endfor -%}
+      {%- endfor -%}
+      {%- endfor -%}
+      {{ ns.value }}
+      
+  pre_tasks:
+    - name: Validar campos obrigatórios
+      ansible.builtin.assert:
+        that:
+          - bucket is defined
+          - bucket is string
+          - bucket is match('^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$')
+          - '''..'' not in bucket and ''.-'' not in bucket and ''-.'' not in bucket'
+          - bucket is not match('^[0-9]+\.[0-9]+\.[0-9]+\.[0-9]+$')
+          - prefixes is defined
+          - prefixes is sequence and prefixes is not string and prefixes is not mapping
+          - prefixes | length > 0
+          - prefixes | select('string') | list | length == prefixes | length
+        fail_msg: Informe bucket válido e prefixes como lista não vazia de textos.
+    
+    - name: Validar tipos opcionais sem exigir sua presença
+      ansible.builtin.assert:
+        that:
+          - skip_versioning_check is not defined or skip_versioning_check is boolean
+          - date_from is not defined or date_from is string
+          - date_to is not defined or date_to is string
+          - object_keys is not defined or (object_keys is sequence and object_keys is not string and object_keys is not
+            mapping)
+          - object_keys is not defined or object_keys | length > 0
+          - version_retention_days is integer and version_retention_days is not boolean
+          - version_retention_days | int > 0
+        fail_msg: Confira os tipos dos campos opcionais; omita os campos não utilizados.
+    
+    - name: Validar prefixos e nomes solicitados
+      no_log: true
+      ansible.builtin.assert:
+        that:
+          - prefixes | reject('equalto', '') | map('trim') | reject('equalto', '') | list | length == prefixes | reject('equalto',
+            '') | list | length
+          - object_keys is not defined or object_keys | select('string') | list | length == object_keys | length
+          - object_keys is not defined or object_keys | map('trim') | reject('equalto', '') | list | length == object_keys
+            | length
+          - object_keys is not defined or object_keys | reject('match', '^s3://') | list | length == 0 or (prefixes |
+            length == 1 and object_keys | reject('match', '^s3://') | select('search', '/') | list | length == 0)
+        fail_msg: Use prefixos válidos e nomes simples com um prefixo, ou URIs S3 completas.
+    
+    - name: Normalizar arquivos e inicializar estado
+      no_log: true
+      ansible.builtin.set_fact:
+        restore_object_uris: |-
+          {%- set ns = namespace(value=[]) -%}
+          {%- for item in object_keys | default([]) -%}
+          {%- set ns.value = ns.value + [item if item.startswith('s3://')
+                       else 's3://' ~ bucket ~ '/' ~ prefixes[0] ~ item] -%}
+          {%- endfor -%}
+          {{ ns.value }}
+        restore_dates: {}
+        restore_query_prefixes: []
+        restore_report: []
+    
+    - name: Validar URIs exatas e pertencimento aos prefixos
+      no_log: true
+      ansible.builtin.assert:
+        that:
+          - item is match('^s3://' ~ (bucket | regex_escape) ~ '/.+$')
+          - item is match('^s3://' ~ (bucket | regex_escape) ~ '/(' ~ (prefixes | map('regex_escape') | join('|')) ~
+            ')')
+        fail_msg: object_keys deve conter URIs do bucket dentro dos prefixos informados.
+      loop: "{{ restore_object_uris }}"
+    
+    - name: Normalizar chaves solicitadas
+      no_log: true
+      ansible.builtin.set_fact:
+        restore_requested: >-
+          {{ restore_object_uris | map('regex_replace', '^s3://' ~ (bucket | regex_escape) ~ '/', '') | unique | list
+          }}
+    
+    - name: Validar formato das datas opcionais com fuso explícito
+      ansible.builtin.assert:
+        that:
+          - item.value is match('^[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]{1,6})?(Z|[+-][0-9]{2}:[0-9]{2})$')
+        fail_msg: "{{ item.key }} deve usar ISO-8601 com segundos e fuso, como 2026-03-01T00:00:00-03:00."
+      loop: "{{ {'date_from': date_from | default(''), 'date_to': date_to | default('')} | dict2items }}"
+      when: item.key in vars
+    
+    - name: Interpretar datas e validar calendário
+      ansible.builtin.set_fact:
+        restore_dates: |-
+          {{ restore_dates | combine({item.key:
+             ((item.value | replace('Z', '+00:00') | to_datetime(restore_date_format))
+              - (restore_epoch | to_datetime('%Y-%m-%dT%H:%M:%S%z'))).total_seconds()}) }}
+      vars:
+        restore_date_format: "{{ '%Y-%m-%dT%H:%M:%S.%f%z' if '.' in item.value else '%Y-%m-%dT%H:%M:%S%z' }}"
+      loop: "{{ {'date_from': date_from | default(''), 'date_to': date_to | default('')} | dict2items }}"
+      when: item.key in vars
+    
+    - name: Validar ordem do intervalo
+      ansible.builtin.assert:
+        that:
+          - restore_dates.date_from is not defined or restore_dates.date_to is not defined or restore_dates.date_from
+            | float <= restore_dates.date_to | float
+        fail_msg: date_from deve ser menor ou igual a date_to.
+    
+    - name: Encerrar com sucesso quando o intervalo ultrapassa a retenção
+      when:
+        - restore_dates.date_from is defined
+        - restore_dates.date_to is defined
+        - (restore_dates.date_to | float - restore_dates.date_from | float) > (version_retention_days | int * 86400)
+      vars:
+        restore_retention_message: >-
+          Nenhuma restauração realizada: o período informado entre date_from e date_to
+          é maior que {{ version_retention_days }} dias, limite de retenção configurado.
+      block:
+        - name: Publicar resultado sem restauração para notificações
+          ansible.builtin.set_stats:
+            data:
+              s3_restore_message: "{{ restore_retention_message }}"
+              s3_restored_items: []
+              s3_already_available_items: []
+              s3_restore_report: []
+              s3_restore_bucket: "{{ bucket }}"
+            per_host: false
+        - name: Informar intervalo acima do limite de retenção
+          ansible.builtin.debug:
+            msg: "{{ restore_retention_message }}"
+        - name: Finalizar execução sem consultar ou alterar o S3
+          ansible.builtin.meta: end_play
+
+    - name: Excluir consultas de prefixos já cobertos por um prefixo anterior
+      ansible.builtin.set_fact:
+        restore_query_prefixes: "{{ restore_query_prefixes + [item] }}"
+      loop: "{{ prefixes | unique | sort }}"
+      when: restore_query_prefixes | length == 0 or item is not match('^(' ~ (restore_query_prefixes | map('regex_escape')
+        | join('|')) ~ ')')
+    
+    - name: Consultar configuração do versionamento
+      ansible.builtin.command:
+        argv: ["{{ aws_cli_binary }}", s3api, get-bucket-versioning, --bucket, "{{ bucket }}", --output, json]
+      register: restore_versioning
+      changed_when: false
+      when: not (skip_versioning_check | default(false))
+    
+    - name: Exigir versionamento habilitado
+      ansible.builtin.assert:
+        that:
+          - (restore_versioning.stdout | from_json).Status | default('') == 'Enabled'
+        fail_msg: O bucket deve ter versionamento Enabled.
+      when: not (skip_versioning_check | default(false))
+    
+    - name: Listar versões e Delete Markers dos prefixos
+      no_log: true
+      ansible.builtin.command:
+        argv: ["{{ aws_cli_binary }}", s3api, list-object-versions, --bucket, "{{ bucket }}", --prefix, "{{ item }}",
+          --output, json]
+      loop: "{{ restore_query_prefixes }}"
+      register: restore_listing_before
+      changed_when: false
+    
+    - name: Indexar estado inicial e versões recuperáveis
+      no_log: true
+      ansible.builtin.set_fact:
+        restore_before: "{{ restore_current_state }}"
+        restore_versions: >-
+          {{ restore_listing_before.results | map(attribute='stdout') | map('from_json') | selectattr('Versions', 'defined')
+          | map(attribute='Versions') | flatten }}
+      vars:
+        restore_source: "{{ restore_listing_before }}"
+   
+    - name: Selecionar somente marcadores atuais dentro do intervalo
+      no_log: true
+      ansible.builtin.set_fact:
+        restore_candidates: |-
+          {%- set ns = namespace(items=[]) -%}
+          {%- for item in restore_before.values() if item.status == 'DELETE_MARKER' -%}
+          {%- set fmt = '%Y-%m-%dT%H:%M:%S.%f%z' if '.' in item.LastModified else '%Y-%m-%dT%H:%M:%S%z' -%}
+          {%- set epoch = ((item.LastModified | replace('Z', '+00:00') | to_datetime(fmt)) - (restore_epoch | to_datetime('%Y-%m-%dT%H:%M:%S%z'))).total_seconds() -%}
+          {%- if (restore_dates.date_from is not defined or epoch >= restore_dates.date_from | float) and (restore_dates.date_to is not defined or epoch <= restore_dates.date_to | float) -%}
+          {%- set ns.items = ns.items + [item] -%}
+          {%- endif -%}
+          {%- endfor -%}
+          {{ ns.items }}
+    
+    - name: Exigir versão de conteúdo recuperável para cada candidato
+      no_log: true
+      ansible.builtin.assert:
+        that:
+          - restore_candidates | map(attribute='Key') | difference(restore_versions | map(attribute='Key') | list) |
+            length == 0
+        fail_msg: Há candidatos sem versão de conteúdo recuperável.
+        quiet: true
+  
+  tasks:
+    - name: Remover somente a versão do Delete Marker selecionado
+      no_log: true
+      ansible.builtin.command:
+        argv: ["{{ aws_cli_binary }}", s3api, delete-object, --bucket, "{{ bucket }}", --key, "{{ item.Key }}", --version-id,
+          "{{ item.VersionId }}", --output, json]
+      loop: "{{ restore_candidates }}"
+      loop_control:
+        label: "{{ item.Key }}"
+      register: restore_deletions
+      changed_when: restore_deletions.rc == 0
+      failed_when: false
+  
+  post_tasks:
+    - name: Consultar novamente as versões após a restauração
+      no_log: true
+      ansible.builtin.command:
+        argv: ["{{ aws_cli_binary }}", s3api, list-object-versions, --bucket, "{{ bucket }}", --prefix, "{{ item }}",
+          --output, json]
+      loop: "{{ restore_query_prefixes }}"
+      register: restore_listing_after
+      changed_when: false
+   
+    - name: Indexar estado final
+      no_log: true
+      ansible.builtin.set_fact:
+        restore_after: "{{ restore_current_state }}"
+      vars:
+        restore_source: "{{ restore_listing_after }}"
+    
+    - name: Montar relatório por objeto
+      no_log: true
+      ansible.builtin.set_fact:
+        restore_report: |-
+          {%- set ns = namespace(value=[]) -%}
+          {%- for item in (restore_requested if object_keys is defined else (restore_before.keys() | list) + (restore_after.keys() | list)) | unique | sort -%}
+          {%- set ns.value = ns.value + [{
+                      'bucket': bucket,
+                      'object_key': item,
+                      'previous_status': restore_before.get(item, {}).get('status', 'NOT_FOUND'),
+                      'current_status': restore_after.get(item, {}).get('status', 'NOT_FOUND'),
+                      'current_version_id': restore_after.get(item, {}).get('VersionId', ''),
+                      'selected_for_restore': item in restore_selected_keys,
+                      'restore_confirmed': item in restore_selected_keys and restore_after.get(item, {}).get('status') == 'AVAILABLE',
+                      'message': (
+                        'Arquivo restaurado com sucesso.'
+                        if item in restore_selected_keys and restore_after.get(item, {}).get('status') == 'AVAILABLE'
+                        else 'O arquivo já existe e está disponível. Nenhuma restauração foi necessária.'
+                        if restore_before.get(item, {}).get('status') == 'AVAILABLE' and restore_after.get(item, {}).get('status') == 'AVAILABLE'
+                        else 'Arquivo não encontrado no bucket.'
+                        if restore_after.get(item, {}).get('status', 'NOT_FOUND') == 'NOT_FOUND'
+                        else 'Arquivo excluído fora do intervalo de datas informado. Restauração não executada.'
+                        if restore_before.get(item, {}).get('status') == 'DELETE_MARKER' and item not in restore_selected_keys and restore_after.get(item, {}).get('status') == 'DELETE_MARKER'
+                        else 'A restauração não foi confirmada. Consulte o status atual do arquivo.'
+                      )
+                    }] -%}
+          {%- endfor -%}
+          {{ ns.value }}
+      vars:
+        restore_selected_keys: "{{ restore_candidates | map(attribute='Key') | list }}"
+    
+    - name: Disponibilizar relatório como artefato do Job Template
+      no_log: true
+      ansible.builtin.set_stats:
+        data:
+          s3_restore_report: "{{ restore_report }}"
+        per_host: false
+   
+    - name: Reunir itens recuperados e itens que já estavam disponíveis
+      no_log: true
+      ansible.builtin.set_fact:
+        restore_recovered_items: |-
+          {{ restore_report | selectattr('restore_confirmed', 'equalto', true)
+             | map(attribute='object_key') | list }}
+        restore_already_available_items: |-
+          {{ restore_report | selectattr('previous_status', 'equalto', 'AVAILABLE')
+             | selectattr('current_status', 'equalto', 'AVAILABLE')
+             | selectattr('selected_for_restore', 'equalto', false)
+             | map(attribute='object_key') | list }}
+   
+    - name: Definir mensagem de conclusão para terminal e notificações
+      ansible.builtin.set_fact:
+        restore_summary: |-
+          {{ 'Restauração concluída com sucesso. Os itens já estão disponíveis.'
+             if restore_recovered_items | length > 0
+             else 'Nenhuma restauração necessária. Os arquivos já existem e estão disponíveis.'
+             if restore_report | length > 0 and restore_report | rejectattr('current_status', 'equalto', 'AVAILABLE') | list | length == 0
+             else 'Nenhum arquivo recuperado. Consulte o relatório de status dos objetos.' }}
+   
+    - name: Preparar mensagem para chat ou email
+      no_log: true
+      ansible.builtin.set_fact:
+        restore_notification_message: |-
+          {{ restore_summary }}
+          Bucket: {{ bucket }}
+          Itens recuperados nesta execução ({{ restore_recovered_items | length }}):
+          {% for key in restore_recovered_items %}
+          - s3://{{ bucket }}/{{ key }}
+          {% endfor %}
+          Arquivos que já estavam disponíveis e não precisaram de restauração ({{ restore_already_available_items | length }}):
+          {% for key in restore_already_available_items %}
+          - s3://{{ bucket }}/{{ key }}
+          {% endfor %}
+   
+    - name: Confirmar que todos os candidatos foram restaurados e os comandos concluíram
+      ansible.builtin.assert:
+        that:
+          - restore_report | selectattr('selected_for_restore', 'equalto', true) | rejectattr('restore_confirmed', 'equalto',
+            true) | list | length == 0
+          - restore_report | selectattr('current_status', 'equalto', 'NOT_FOUND') | list | length == 0
+          - restore_deletions.results | default([]) | rejectattr('skipped', 'defined') | selectattr('rc', 'ne', 0) |
+            list | length == 0
+        fail_msg: >-
+          Há objetos não recuperados, não encontrados ou falhas nos comandos.
+          Bucket: {{ bucket }}.
+          Chaves não encontradas na consulta final:
+          {{ restore_report | selectattr('current_status', 'equalto', 'NOT_FOUND')
+             | map(attribute='object_key') | list }}.
+          Candidatos sem restauração confirmada:
+          {{ restore_report | selectattr('selected_for_restore', 'equalto', true)
+             | rejectattr('restore_confirmed', 'equalto', true)
+             | map(attribute='object_key') | list }}.
+          Consulte também o artefato s3_restore_report.
+        quiet: true
+   
+    - name: Apresentar resultado da restauração
+      ansible.builtin.debug:
+        msg:
+          resultado: "{{ restore_summary }}"
+          bucket: "{{ bucket }}"
+          total_recuperados: "{{ restore_recovered_items | length }}"
+          arquivos_recuperados: "{{ restore_recovered_items }}"
+          total_sem_necessidade_de_restore: "{{ restore_already_available_items | length }}"
+   
+    - name: Disponibilizar mensagem e itens recuperados para notificações
+      no_log: true
+      ansible.builtin.set_stats:
+        data:
+          s3_restore_message: "{{ restore_notification_message }}"
+          s3_restored_items: "{{ restore_recovered_items }}"
+          s3_already_available_items: "{{ restore_already_available_items }}"
+          s3_restore_bucket: "{{ bucket }}"
+        per_host: false

@@ -1,0 +1,8 @@
+*.json
+ansible-navigator-s3.yml
+ee-s3
+README.md
+other_infos.txt
+scritp_restore.py
+*.log
+__pycache__

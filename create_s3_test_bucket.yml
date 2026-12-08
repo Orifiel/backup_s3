@@ -1,0 +1,106 @@
+---
+- name: Preparar bucket e arquivos para testes de recuperação S3
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  environment:
+    AWS_PAGER: ''
+    AWS_CLI_AUTO_PROMPT: 'off'
+  vars:
+    bucket: s3-demo-cleiton
+    test_prefix: Teste/
+    aws_region: us-east-2
+    aws_cli_binary: aws
+
+  tasks:
+    - name: Validar parâmetros
+      ansible.builtin.assert:
+        that:
+          - bucket is string and bucket | length > 0
+          - test_prefix is string and test_prefix | length > 0
+          - test_prefix.endswith('/')
+          - aws_region is string and aws_region | length > 0
+
+    - name: Validar autenticação AWS
+      ansible.builtin.command:
+        argv: ['{{ aws_cli_binary }}', sts, get-caller-identity, --region, '{{ aws_region }}', --output, json]
+      changed_when: false
+
+    - name: Consultar buckets da conta
+      ansible.builtin.command:
+        argv: ['{{ aws_cli_binary }}', s3api, list-buckets, --region, '{{ aws_region }}', --output, json]
+      register: test_buckets
+      changed_when: false
+
+    - name: Criar bucket quando ausente
+      ansible.builtin.command:
+        argv: >-
+          {{ [aws_cli_binary, 's3api', 'create-bucket', '--bucket', bucket,
+              '--region', aws_region]
+             + ([] if aws_region == 'us-east-1' else
+                ['--create-bucket-configuration', 'LocationConstraint=' ~ aws_region]) }}
+      when: bucket not in ((test_buckets.stdout | from_json).Buckets | map(attribute='Name') | list)
+      changed_when: true
+
+    - name: Consultar arquivos existentes
+      ansible.builtin.command:
+        argv: ['{{ aws_cli_binary }}', s3api, list-objects-v2, --bucket, '{{ bucket }}', --prefix, '{{ test_prefix }}', --region, '{{ aws_region }}', --output, json]
+      register: test_existing
+      changed_when: false
+
+    - name: Preparar arquivos e enviar somente os ausentes
+      block:
+        - name: Criar diretório temporário
+          ansible.builtin.tempfile:
+            state: directory
+            prefix: s3-test-files-
+          register: test_temp
+
+        - name: Gerar arquivos ausentes
+          ansible.builtin.copy:
+            dest: '{{ test_temp.path }}/files{{ "%03d" | format(item) }}.txt'
+            content: 'Arquivo de teste {{ "%03d" | format(item) }} para recuperação S3.{{ "\n" }}'
+            mode: '0600'
+          loop: '{{ range(1, 101) | list }}'
+          loop_control:
+            label: 'files{{ "%03d" | format(item) }}.txt'
+          when: >-
+            (test_prefix ~ 'files' ~ ('%03d' | format(item)) ~ '.txt')
+            not in ((test_existing.stdout | from_json).get('Contents', []) | map(attribute='Key') | list)
+          register: test_generated
+          changed_when: false
+
+        - name: Enviar arquivos ausentes
+          ansible.builtin.command:
+            argv: ['{{ aws_cli_binary }}', s3, cp, '{{ test_temp.path }}/', 's3://{{ bucket }}/{{ test_prefix }}', --recursive, --region, '{{ aws_region }}', --only-show-errors]
+          when: test_generated.results | rejectattr('skipped', 'defined') | list | length > 0
+          register: test_upload
+          changed_when: true
+      always:
+        - name: Remover diretório temporário
+          ansible.builtin.file:
+            path: '{{ test_temp.path }}'
+            state: absent
+          when: test_temp.path is defined
+          changed_when: false
+
+    - name: Consultar arquivos após o envio
+      ansible.builtin.command:
+        argv: ['{{ aws_cli_binary }}', s3api, list-objects-v2, --bucket, '{{ bucket }}', --prefix, '{{ test_prefix }}', --region, '{{ aws_region }}', --output, json]
+      register: test_final_objects
+      changed_when: false
+
+    - name: Conferir presença de cada arquivo
+      ansible.builtin.assert:
+        that:
+          - >-
+            (test_prefix ~ 'files' ~ ('%03d' | format(item)) ~ '.txt')
+            in ((test_final_objects.stdout | from_json).get('Contents', []) | map(attribute='Key') | list)
+        quiet: true
+      loop: '{{ range(1, 101) | list }}'
+      loop_control:
+        label: 'files{{ "%03d" | format(item) }}.txt'
+
+    - name: Mostrar resultado
+      ansible.builtin.debug:
+        msg: 'Bucket {{ bucket }} preparado com 100 arquivos files001.txt a files100.txt em {{ test_prefix }}.'
