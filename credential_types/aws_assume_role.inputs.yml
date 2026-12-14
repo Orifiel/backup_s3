@@ -1,0 +1,22 @@
+fields:
+  - id: target_role_arn
+    type: string
+    label: ARN da role de destino
+  - id: aws_region
+    type: string
+    label: Regiao AWS (exemplo us-east-2)
+  - id: role_session_name
+    type: string
+    label: Nome da sessao (exemplo aap-s3-restore)
+  - id: duration_seconds
+    type: string
+    label: Duracao da sessao em segundos
+    choices:
+      - '900'
+      - '1800'
+      - '3600'
+required:
+  - target_role_arn
+  - aws_region
+  - role_session_name
+  - duration_seconds

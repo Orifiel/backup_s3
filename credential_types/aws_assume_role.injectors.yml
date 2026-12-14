@@ -1,0 +1,16 @@
+file:
+  template: |
+    [profile aap-assume-role]
+    role_arn = {{ target_role_arn }}
+    credential_source = Ec2InstanceMetadata
+    role_session_name = {{ role_session_name }}
+    duration_seconds = {{ duration_seconds }}
+    region = {{ aws_region }}
+env:
+  AWS_CONFIG_FILE: '{{ tower.filename }}'
+  AWS_SHARED_CREDENTIALS_FILE: /dev/null
+  AWS_PROFILE: aap-assume-role
+  AWS_REGION: '{{ aws_region }}'
+  AWS_DEFAULT_REGION: '{{ aws_region }}'
+  AWS_EC2_METADATA_DISABLED: 'false'
+  AWS_SDK_LOAD_CONFIG: '1'
