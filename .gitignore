@@ -1,8 +1,9 @@
 *.json
-ansible-navigator-s3.yml
+ansible-navigator.yml
 ee-s3
 README.md
 other_infos.txt
 scritp_restore.py
 *.log
 __pycache__
+*.pem
