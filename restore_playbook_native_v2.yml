@@ -208,7 +208,7 @@
       when: not (skip_versioning_check | default(false))
     
     - name: Listar versões e Delete Markers dos prefixos
-      no_log: true
+      no_log: false
       ansible.builtin.command:
         argv: ["{{ aws_cli_binary }}", s3api, list-object-versions, --bucket, "{{ bucket }}", --prefix, "{{ item }}",
           --output, json]
