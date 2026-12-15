@@ -1,0 +1,39 @@
+---
+# Importar no localhost do Execution Environment, com a credencial IAMROLE associada.
+- name: Obter credenciais temporarias resolvidas pelo profile AWS
+  ansible.builtin.command:
+    argv:
+      - '{{ ansible_playbook_python }}'
+      - '-c'
+      - |
+        import json
+        import boto3
+
+        session = boto3.Session()
+        credentials = session.get_credentials()
+        if credentials is None:
+            raise RuntimeError("Nenhuma credencial AWS foi resolvida")
+        frozen = credentials.get_frozen_credentials()
+        if not all((frozen.access_key, frozen.secret_key, frozen.token, session.region_name)):
+            raise RuntimeError("Credenciais temporarias ou regiao AWS incompletas")
+        print(json.dumps({
+            "AWS_ACCESS_KEY_ID": frozen.access_key,
+            "AWS_SECRET_ACCESS_KEY": frozen.secret_key,
+            "AWS_SESSION_TOKEN": frozen.token,
+            "AWS_DEFAULT_REGION": session.region_name
+        }))
+  register: aws_resolved_credentials
+  changed_when: false
+  check_mode: false
+  no_log: true
+
+- name: Montar aws_env para as proximas tarefas do job
+  ansible.builtin.set_fact:
+    aws_env: '{{ aws_resolved_credentials.stdout | from_json }}'
+    cacheable: false
+  no_log: true
+
+- name: Limpar resultado intermediario com credenciais
+  ansible.builtin.set_fact:
+    aws_resolved_credentials: {}
+  no_log: true
