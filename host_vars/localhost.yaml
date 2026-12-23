@@ -5,4 +5,4 @@ prefixes: Teste, Cleiton, Nicolas
 #date_from: "2026-12-06T00:00:01-03:00" 
 #date_to: "2026-12-08T15:56:01-03:00"
 version_retention_days: 10
-skip_versioning_check: false  
+skip_versioning_check: true  
