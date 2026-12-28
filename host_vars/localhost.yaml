@@ -6,3 +6,11 @@ prefixes: Teste, Cleiton, Nicolas
 #date_to: "2026-12-08T15:56:01-03:00"
 version_retention_days: 10
 skip_versioning_check: true  
+
+#aws credentials
+aws_region: "us-east-1"
+aws_account_id: "923947795688"
+iam_role_name: "aap-s3-restore-target-role"
+iam_role_arn: "arn:aws:iam::{{ aws_account_id }}:role/{{ iam_role_name }}"
+session_name: "teste"
+sts_duration_seconds: 3600
