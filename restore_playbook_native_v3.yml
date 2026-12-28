@@ -36,9 +36,9 @@
           AWS_DEFAULT_REGION: "{{ aws_region }}"
       no_log: true
 
-    - name: Debug
-      ansible.builtin.debug:
-        var: aws_env
+    #- name: Debug
+    #  ansible.builtin.debug:
+    #    var: aws_env
 
     - name: Normalizar campos opcionais recebidos do survey
       ansible.builtin.set_fact:
