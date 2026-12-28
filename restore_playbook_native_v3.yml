@@ -325,6 +325,7 @@
   
   post_tasks:
     - name: Consultar novamente as versões após a restauração
+      environment: "{{ aws_env }}"
       no_log: true
       ansible.builtin.command:
         argv: ["{{ aws_cli_binary }}", s3api, list-object-versions, --bucket, "{{ bucket }}", --prefix, "{{ item }}",
