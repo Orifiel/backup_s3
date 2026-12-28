@@ -79,6 +79,10 @@
           AWS_DEFAULT_REGION: "{{ aws_region }}"
       no_log: false
 
+    - name: Debug
+      ansible.builtin.debug:
+        var: aws_env
+
     - name: Normalizar campos opcionais recebidos do survey
       ansible.builtin.set_fact:
         restore_options: |-
@@ -216,9 +220,11 @@
               s3_restore_report: []
               s3_restore_bucket: "{{ bucket }}"
             per_host: false
+
         - name: Informar intervalo acima do limite de retenção
           ansible.builtin.debug:
             msg: "{{ restore_retention_message }}"
+
         - name: Finalizar execução sem consultar ou alterar o S3
           ansible.builtin.meta: end_play
 
