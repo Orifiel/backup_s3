@@ -1,0 +1,45 @@
+aws_cli_binary: aws
+# Valores derivados preservam as extra vars originais do Job Template.
+restore_prefixes: "{{ prefixes.split(',') | map('trim') | list if prefixes is string else prefixes | list }}"
+restore_object_keys: "{{ restore_options.object_keys.split(',') | map('trim') | list if restore_options.object_keys is string else restore_options.object_keys | default([]) | list }}"
+restore_simple_names: "{{ restore_object_keys | reject('match', '^s3://') | unique | list }}"
+restore_exact_keys: "{{ restore_object_keys | select('match', '^s3://') | map('regex_replace', '^s3://' ~ (bucket | regex_escape) ~ '/', '') | list }}"
+restore_name_prefixes: "{{ restore_prefixes | map('regex_replace', '([^/])$', '\\1/') | unique | list }}"
+restore_recovered_items: |-
+  {{ restore_report | selectattr('restore_confirmed', 'equalto', true)
+     | map(attribute='object_key') | list }}
+restore_already_available_items: |-
+  {{ restore_report | selectattr('previous_status', 'equalto', 'AVAILABLE')
+     | selectattr('current_status', 'equalto', 'AVAILABLE')
+     | selectattr('selected_for_restore', 'equalto', false)
+     | map(attribute='object_key') | list }}
+restore_summary: |-
+  {{ 'Restauração concluída com sucesso. Os itens já estão disponíveis.'
+     if restore_recovered_items | length > 0
+     else 'Nenhuma restauração necessária. Os arquivos já existem e estão disponíveis.'
+     if restore_report | length > 0 and restore_report | rejectattr('current_status', 'equalto', 'AVAILABLE') | list | length == 0
+     else 'Nenhum arquivo recuperado. Consulte o relatório de status dos objetos.' }}
+restore_notification_message: |-
+  {{ restore_summary }}
+  Bucket: {{ bucket }}
+  Itens recuperados nesta execução ({{ restore_recovered_items | length }}):
+  {% for key in restore_recovered_items %}
+  - s3://{{ bucket }}/{{ key }}
+  {% endfor %}
+  Arquivos que já estavam disponíveis e não precisaram de restauração ({{ restore_already_available_items | length }}):
+  {% for key in restore_already_available_items %}
+  - s3://{{ bucket }}/{{ key }}
+  {% endfor %}
+restore_epoch: 1970-01-01T00:00:00+0000
+restore_current_state: |-
+  {%- set ns = namespace(value={}) -%}
+  {%- for group, status in [('Versions', 'AVAILABLE'), ('DeleteMarkers', 'DELETE_MARKER')] -%}
+  {%- for result in restore_source.results -%}
+  {%- for item in (result.stdout | from_json).get(group, []) if item.IsLatest -%}
+  {%- if restore_object_keys | length == 0 or item.Key in restore_requested -%}
+  {%- set ns.value = ns.value | combine({item.Key: item | combine({'status': status})}) -%}
+  {%- endif -%}
+  {%- endfor -%}
+  {%- endfor -%}
+  {%- endfor -%}
+  {{ ns.value }}
