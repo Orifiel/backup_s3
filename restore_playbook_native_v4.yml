@@ -12,8 +12,8 @@
    
       
   pre_tasks:
-    - name: Validar e usar a identidade preparada pelo Execution Environment
-      ansible.builtin.import_tasks: credential_types/validar_aws_env.tasks.yml
+    #- name: Validar e usar a identidade preparada pelo Execution Environment
+    #  ansible.builtin.import_tasks: credential_types/validar_aws_env.tasks.yml
 
     - name: Normalizar campos opcionais recebidos do survey
       ansible.builtin.set_fact:
