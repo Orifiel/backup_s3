@@ -168,7 +168,7 @@
         | join('|')) ~ ')')
     
     - name: Consultar configuração do versionamento
-      environment: "{{ aws_env }}"
+      #environment: "{{ aws_env }}"
       ansible.builtin.command:
         argv: ["{{ aws_cli_binary }}", s3api, get-bucket-versioning, --bucket, "{{ bucket }}", --output, json]
       register: restore_versioning
@@ -184,7 +184,7 @@
     
     - name: Listar versões e Delete Markers dos prefixos
       no_log: false
-      environment: "{{ aws_env }}"
+      #environment: "{{ aws_env }}"
       ansible.builtin.command:
         argv: ["{{ aws_cli_binary }}", s3api, list-object-versions, --bucket, "{{ bucket }}", --prefix, "{{ item }}",
           --output, json]
@@ -243,7 +243,7 @@
   
   tasks:
     - name: Remover somente a versão do Delete Marker selecionado
-      environment: "{{ aws_env }}"
+      #environment: "{{ aws_env }}"
       no_log: true
       ansible.builtin.command:
         argv: ["{{ aws_cli_binary }}", s3api, delete-object, --bucket, "{{ bucket }}", --key, "{{ item.Key }}", --version-id,
@@ -257,7 +257,7 @@
   
   post_tasks:
     - name: Consultar novamente as versões após a restauração
-      environment: "{{ aws_env }}"
+      #environment: "{{ aws_env }}"
       no_log: true
       ansible.builtin.command:
         argv: ["{{ aws_cli_binary }}", s3api, list-object-versions, --bucket, "{{ bucket }}", --prefix, "{{ item }}",
