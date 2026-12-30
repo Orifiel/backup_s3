@@ -375,3 +375,30 @@
           s3_already_available_items: "{{ restore_already_available_items }}"
           s3_restore_bucket: "{{ bucket }}"
         per_host: false
+
+    - name: Enviar e-mail de notificação pelo Postfix local
+      community.general.mail:
+        host: 172.16.26.100
+        port: 25
+        secure: never
+
+        # Define quem está enviando
+        from: Ansible Bot <cleitonmattos87@gmail.com>
+        # Define quem vai receber (o usuário root local do seu lab)
+        to: "cmattos@redhat.com"
+
+
+        subject: "Resultado S3_Recovery_Files"
+        # Corpo da mensagem (o '|' permite escrever em várias linhas)
+        body: |
+          Olá!
+
+          Ansible concluiu a automação S3_Recovery_Files.
+
+          {{ data.s3_restore_message}}
+          {{ data.s3_restore_bucket}}
+          {{ data.s3_restored_items}}
+          {{ data.s3_already_available_items}}
+          
+          Atenciosamente,
+          Ansible BOT - Ansible Automation Platform
