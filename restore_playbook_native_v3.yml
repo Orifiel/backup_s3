@@ -395,10 +395,10 @@
 
           Ansible concluiu a automação S3_Recovery_Files.
 
-          {{ data.s3_restore_message}}
-          {{ data.s3_restore_bucket}}
-          {{ data.s3_restored_items}}
-          {{ data.s3_already_available_items}}
-          
+          "{{ s3_restore_message }}"
+          "{{ s3_restore_bucket }}"
+          "{{ s3_restored_items }}"
+          "{{ s3_already_available_items }}"
+
           Atenciosamente,
           Ansible BOT - Ansible Automation Platform
