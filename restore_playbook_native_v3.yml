@@ -381,24 +381,15 @@
         host: 172.16.26.100
         port: 25
         secure: never
-
-        # Define quem está enviando
         from: Ansible Bot <cleitonmattos87@gmail.com>
-        # Define quem vai receber (o usuário root local do seu lab)
         to: "cmattos@redhat.com"
-
-
         subject: "Resultado S3_Recovery_Files"
-        # Corpo da mensagem (o '|' permite escrever em várias linhas)
         body: |
           Olá!
 
           Ansible concluiu a automação S3_Recovery_Files.
 
-          "{{ s3_restore_message }}"
-          "{{ s3_restore_bucket }}"
-          "{{ s3_restored_items }}"
-          "{{ s3_already_available_items }}"
-
+          "{{ restore_notification_message }}"
+   
           Atenciosamente,
           Ansible BOT - Ansible Automation Platform
