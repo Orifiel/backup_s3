@@ -10,7 +10,7 @@ skip_versioning_check: false
 #aws credentials
 aws_region: "us-east-1"
 aws_account_id: "729241150618"
-iam_role_name: "aap-s3-restore-target-role"
+iam_role_name: "aap-s3-lab-restore-role"
 iam_role_arn: "arn:aws:iam::{{ aws_account_id }}:role/{{ iam_role_name }}"
 session_name: "teste"
 sts_duration_seconds: 3600
