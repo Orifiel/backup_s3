@@ -7,4 +7,6 @@ scritp_restore.py
 *.log
 __pycache__
 *.pem
+artifacts/
 tests
+ee-provision/ 

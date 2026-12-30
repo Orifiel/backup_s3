@@ -1,0 +1,691 @@
+---
+# AWS CLI v2 + ansible-core: não exige coleções adicionais.
+# Não carrega host_vars/localhost.yaml: usa um alias exclusivo para o provisionamento.
+- name: Definir executor local isolado das variáveis do restore
+  hosts: localhost
+  connection: local
+  gather_facts: false
+  tasks:
+    - name: Criar alias de provisionamento
+      tags: [always]
+      ansible.builtin.add_host:
+        name: aws_provisioner
+        groups: aws_provisioners
+        ansible_connection: local
+        ansible_python_interpreter: '{{ ansible_playbook_python }}'
+        ansible_remote_tmp: /tmp/ansible-aws-restore
+        ansible_async_dir: '{{ playbook_dir }}/artifacts/.ansible_async'
+
+- name: Provisionar laboratório AWS para restore por IAM Role
+  hosts: aws_provisioners
+  gather_facts: false
+  vars_files:
+    - vars/provision_aws_restore.yml
+  environment:
+    AWS_PAGER: ''
+    AWS_CLI_AUTO_PROMPT: 'off'
+    AWS_EC2_METADATA_DISABLED: 'true'
+    AWS_DEFAULT_REGION: '{{ provision_region }}'
+  vars:
+    provision_template:
+      AWSTemplateFormatVersion: '2010-09-09'
+      Description: RHEL execution node, IAM AssumeRole and versioned S3 for AAP restore
+      Parameters:
+        ImageId: {Type: 'AWS::EC2::Image::Id'}
+        PublicKey: {Type: String}
+        BucketName: {Type: String}
+        RestoreBucketName: {Type: String}
+        InstanceType: {Type: String}
+      Resources:
+        Vpc:
+          Type: AWS::EC2::VPC
+          Properties:
+            CidrBlock: '{{ provision_vpc_cidr }}'
+            EnableDnsSupport: true
+            EnableDnsHostnames: true
+            Tags: [{Key: Name, Value: {Ref: 'AWS::StackName'}}]
+        InternetGateway:
+          Type: AWS::EC2::InternetGateway
+        GatewayAttachment:
+          Type: AWS::EC2::VPCGatewayAttachment
+          Properties:
+            VpcId: {Ref: Vpc}
+            InternetGatewayId: {Ref: InternetGateway}
+        Subnet:
+          Type: AWS::EC2::Subnet
+          Properties:
+            VpcId: {Ref: Vpc}
+            CidrBlock: '{{ provision_subnet_cidr }}'
+            MapPublicIpOnLaunch: false
+        RouteTable:
+          Type: AWS::EC2::RouteTable
+          Properties:
+            VpcId: {Ref: Vpc}
+        InternetRoute:
+          Type: AWS::EC2::Route
+          DependsOn: GatewayAttachment
+          Properties:
+            RouteTableId: {Ref: RouteTable}
+            DestinationCidrBlock: 0.0.0.0/0
+            GatewayId: {Ref: InternetGateway}
+        SubnetRouteAssociation:
+          Type: AWS::EC2::SubnetRouteTableAssociation
+          Properties:
+            SubnetId: {Ref: Subnet}
+            RouteTableId: {Ref: RouteTable}
+        SecurityGroup:
+          Type: AWS::EC2::SecurityGroup
+          Properties:
+            GroupDescription: SSH and Receptor only from authorized AAP sources
+            VpcId: {Ref: Vpc}
+            SecurityGroupIngress: '{{ provision_ingress }}'
+            SecurityGroupEgress:
+              - IpProtocol: '-1'
+                CidrIp: 0.0.0.0/0
+        KeyPair:
+          Type: AWS::EC2::KeyPair
+          Properties:
+            KeyName: {Fn::Sub: '${AWS::StackName}-installer'}
+            PublicKeyMaterial: {Ref: PublicKey}
+        Bucket:
+          Type: AWS::S3::Bucket
+          DeletionPolicy: Retain
+          UpdateReplacePolicy: Retain
+          Properties:
+            BucketName: {Ref: BucketName}
+            VersioningConfiguration: {Status: Enabled}
+            OwnershipControls:
+              Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+            PublicAccessBlockConfiguration:
+              BlockPublicAcls: true
+              IgnorePublicAcls: true
+              BlockPublicPolicy: true
+              RestrictPublicBuckets: true
+            BucketEncryption:
+              ServerSideEncryptionConfiguration:
+                - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+        BucketPolicy:
+          Type: AWS::S3::BucketPolicy
+          Properties:
+            Bucket: {Ref: Bucket}
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Deny
+                  Principal: '*'
+                  Action: 's3:*'
+                  Resource:
+                    - {Fn::GetAtt: [Bucket, Arn]}
+                    - {Fn::Sub: '${Bucket.Arn}/*'}
+                  Condition:
+                    Bool: {'aws:SecureTransport': 'false'}
+        RestoreBucket:
+          Type: AWS::S3::Bucket
+          DeletionPolicy: Retain
+          UpdateReplacePolicy: Retain
+          Properties:
+            BucketName: {Ref: RestoreBucketName}
+            VersioningConfiguration: {Status: Enabled}
+            OwnershipControls:
+              Rules: [{ObjectOwnership: BucketOwnerEnforced}]
+            PublicAccessBlockConfiguration:
+              BlockPublicAcls: true
+              IgnorePublicAcls: true
+              BlockPublicPolicy: true
+              RestrictPublicBuckets: true
+            BucketEncryption:
+              ServerSideEncryptionConfiguration:
+                - ServerSideEncryptionByDefault: {SSEAlgorithm: AES256}
+        RestoreBucketPolicy:
+          Type: AWS::S3::BucketPolicy
+          Properties:
+            Bucket: {Ref: RestoreBucket}
+            PolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Deny
+                  Principal: '*'
+                  Action: 's3:*'
+                  Resource:
+                    - {Fn::GetAtt: [RestoreBucket, Arn]}
+                    - {Fn::Sub: '${RestoreBucket.Arn}/*'}
+                  Condition:
+                    Bool: {'aws:SecureTransport': 'false'}
+        NodeRole:
+          Type: AWS::IAM::Role
+          Properties:
+            RoleName: {Fn::Sub: '${AWS::StackName}-node-role'}
+            AssumeRolePolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Principal: {Service: ec2.amazonaws.com}
+                  Action: sts:AssumeRole
+            Policies:
+              - PolicyName: AssumeRestoreRole
+                PolicyDocument:
+                  Version: '2012-10-17'
+                  Statement:
+                    - Effect: Allow
+                      Action: sts:AssumeRole
+                      Resource:
+                        Fn::Sub: 'arn:${AWS::Partition}:iam::${AWS::AccountId}:role/${AWS::StackName}-restore-role'
+        RestoreRole:
+          Type: AWS::IAM::Role
+          Properties:
+            RoleName: {Fn::Sub: '${AWS::StackName}-restore-role'}
+            MaxSessionDuration: 3600
+            AssumeRolePolicyDocument:
+              Version: '2012-10-17'
+              Statement:
+                - Effect: Allow
+                  Principal:
+                    AWS: {Fn::GetAtt: [NodeRole, Arn]}
+                  Action: sts:AssumeRole
+            Policies:
+              - PolicyName: RestoreSelectedPrefixes
+                PolicyDocument:
+                  Version: '2012-10-17'
+                  Statement:
+                    - Effect: Allow
+                      Action: s3:GetBucketVersioning
+                      Resource: {Fn::GetAtt: [RestoreBucket, Arn]}
+                    - Effect: Allow
+                      Action: s3:ListBucketVersions
+                      Resource: {Fn::GetAtt: [RestoreBucket, Arn]}
+                      Condition:
+                        StringLike:
+                          s3:prefix: '{{ provision_list_prefixes }}'
+                    - Effect: Allow
+                      Action: s3:DeleteObjectVersion
+                      Resource: '{{ provision_object_resources }}'
+        InstanceProfile:
+          Type: AWS::IAM::InstanceProfile
+          Properties:
+            Roles: [{Ref: NodeRole}]
+        Node:
+          Type: AWS::EC2::Instance
+          DependsOn: [InternetRoute, SubnetRouteAssociation]
+          Properties:
+            ImageId: {Ref: ImageId}
+            InstanceType: {Ref: InstanceType}
+            KeyName: {Ref: KeyPair}
+            SubnetId: {Ref: Subnet}
+            SecurityGroupIds: [{Ref: SecurityGroup}]
+            IamInstanceProfile: {Ref: InstanceProfile}
+            MetadataOptions:
+              HttpEndpoint: enabled
+              HttpTokens: required
+              HttpPutResponseHopLimit: 2
+            BlockDeviceMappings:
+              - DeviceName: '{{ provision_root_device }}'
+                Ebs:
+                  VolumeSize: '{{ provision_root_volume_gb }}'
+                  VolumeType: gp3
+                  Encrypted: true
+                  DeleteOnTermination: true
+            Tags:
+              - Key: Name
+                Value: {Fn::Sub: '${AWS::StackName}-execution'}
+            UserData:
+              Fn::Base64: |
+                #!/bin/bash
+                set -euo pipefail
+                for attempt in $(seq 1 30); do
+                  if dnf install -y python3 unzip; then break; fi
+                  sleep 10
+                done
+                command -v python3
+                command -v unzip
+                workdir=$(mktemp -d)
+                trap 'rm -rf "$workdir"' EXIT
+                cd "$workdir"
+                python3 -c "import urllib.request; urllib.request.urlretrieve('https://awscli.amazonaws.com/awscli-exe-linux-x86_64.zip', 'awscliv2.zip')"
+                unzip -q awscliv2.zip
+                ./aws/install
+        PublicIp:
+          Type: AWS::EC2::EIP
+          DependsOn: GatewayAttachment
+          Properties:
+            Domain: vpc
+        PublicIpAssociation:
+          Type: AWS::EC2::EIPAssociation
+          Properties:
+            AllocationId: {Fn::GetAtt: [PublicIp, AllocationId]}
+            InstanceId: {Ref: Node}
+      Outputs:
+        InstanceId: {Value: {Ref: Node}}
+        PublicIp: {Value: {Ref: PublicIp}}
+        PrivateIp: {Value: {Fn::GetAtt: [Node, PrivateIp]}}
+        BucketName: {Value: {Ref: RestoreBucket}}
+        InfrastructureBucketName: {Value: {Ref: Bucket}}
+        SourceRoleArn: {Value: {Fn::GetAtt: [NodeRole, Arn]}}
+        RestoreRoleArn: {Value: {Fn::GetAtt: [RestoreRole, Arn]}}
+        VpcId: {Value: {Ref: Vpc}}
+        SecurityGroupId: {Value: {Ref: SecurityGroup}}
+
+  tasks:
+    - name: Conferir ferramentas no ambiente que executa o provisionamento
+      ansible.builtin.command:
+        argv:
+          - '{{ ansible_playbook_python }}'
+          - -c
+          - 'import json, shutil; print(json.dumps({name: shutil.which(name) for name in ["aws", "ssh", "ssh-keygen"]}))'
+      register: provision_tools
+      changed_when: false
+
+    - name: Exigir AWS CLI e OpenSSH no Execution Environment
+      ansible.builtin.assert:
+        that:
+          - (provision_tools.stdout | from_json).values() | select('equalto', none) | list | length == 0
+        fail_msg: 'O EE precisa de aws, ssh e ssh-keygen no PATH. Construa ee-provision/Containerfile e use localhost/ee-aws-provision:1.0 no ansible-navigator.yml. Consulte PROVISIONAMENTO.md.'
+
+    - name: Validar entradas antes de acessar AWS
+      ansible.builtin.assert:
+        that:
+          - not ansible_check_mode
+          - provision_stack_name is match('^[a-zA-Z][a-zA-Z0-9-]{0,39}$')
+          - provision_ssh_cidrs | length > 0
+          - provision_receptor_cidrs | length > 0
+          - provision_s3_prefixes | length > 0
+          - provision_root_volume_gb | int >= 60
+          - provision_private_key_path | length > 0
+          - provision_region is match('^[a-z]{2}-[a-z]+-[0-9]+$')
+          - provision_restore_bucket_name is match('^[a-z0-9][a-z0-9-]{1,61}[a-z0-9]$')
+        fail_msg: Preencha vars/provision_aws_restore.yml com os CIDRs autorizados e caminhos das chaves. Execute sem --check.
+
+    - name: Validar CIDRs IPv4 e rede dedicada
+      ansible.builtin.command:
+        argv:
+          - '{{ ansible_playbook_python }}'
+          - -c
+          - |
+            import ipaddress, json, sys
+            data = json.loads(sys.argv[1])
+            vpc = ipaddress.IPv4Network(data['vpc'])
+            subnet = ipaddress.IPv4Network(data['subnet'])
+            assert subnet.subnet_of(vpc), 'Subnet deve pertencer à VPC'
+            for cidr in data['ingress']:
+                net = ipaddress.IPv4Network(cidr)
+                assert net.prefixlen > 0, 'Não permita entrada de 0.0.0.0/0'
+          - '{{ {"vpc": provision_vpc_cidr, "subnet": provision_subnet_cidr, "ingress": provision_ssh_cidrs + provision_receptor_cidrs} | to_json }}'
+      changed_when: false
+
+    - name: Validar escopo dos prefixos S3
+      ansible.builtin.assert:
+        that:
+          - item is string
+          - item is match('^[A-Za-z0-9_-]+(/[A-Za-z0-9_-]+)*$')
+        fail_msg: Informe prefixos sem barra final, espaços ou curingas; exemplo Teste ou backup/diario.
+      loop: '{{ provision_s3_prefixes }}'
+
+    - name: Validar chave privada local sem exibir seu conteúdo
+      ansible.builtin.command:
+        argv: [ssh-keygen, -y, -P, '', -f, '{{ provision_private_key_path }}']
+      register: provision_public_key
+      changed_when: false
+      no_log: true
+
+    - name: Validar autenticação de provisionamento
+      ansible.builtin.command:
+        argv: [aws, sts, get-caller-identity, --region, '{{ provision_region }}', --output, json]
+      register: provision_identity
+      changed_when: false
+
+    - name: Definir nome exclusivo do bucket e regras de acesso
+      ansible.builtin.set_fact:
+        provision_effective_bucket: '{{ provision_bucket_name | default(provision_stack_name ~ "-" ~ (provision_identity.stdout | from_json).Account ~ "-" ~ provision_region, true) }}'
+        provision_ingress: []
+        provision_list_prefixes: []
+        provision_object_resources: []
+
+    - name: Definir regras SSH restritas
+      ansible.builtin.set_fact:
+        provision_ingress: '{{ provision_ingress + [{"IpProtocol": "tcp", "FromPort": 22, "ToPort": 22, "CidrIp": item}] }}'
+      loop: '{{ provision_ssh_cidrs | unique }}'
+
+    - name: Definir regras Receptor restritas
+      ansible.builtin.set_fact:
+        provision_ingress: '{{ provision_ingress + [{"IpProtocol": "tcp", "FromPort": 27199, "ToPort": 27199, "CidrIp": item}] }}'
+      loop: '{{ provision_receptor_cidrs | unique }}'
+
+    - name: Definir permissões de restore por prefixo
+      ansible.builtin.set_fact:
+        provision_list_prefixes: '{{ provision_list_prefixes + [item, item ~ "/*"] }}'
+        provision_object_resources: '{{ provision_object_resources + [{"Fn::Sub": "${RestoreBucket.Arn}/" ~ item ~ "/*"}] }}'
+      loop: '{{ provision_s3_prefixes | unique }}'
+
+    - name: Consultar AMIs oficiais RHEL 9 x86_64
+      ansible.builtin.command:
+        argv:
+          - aws
+          - ec2
+          - describe-images
+          - --owners
+          - '309956199498'
+          - --filters
+          - 'Name=name,Values=RHEL-9*_HVM-*-x86_64-*'
+          - 'Name=architecture,Values=x86_64'
+          - 'Name=virtualization-type,Values=hvm'
+          - 'Name=root-device-type,Values=ebs'
+          - 'Name=state,Values=available'
+          - --region
+          - '{{ provision_region }}'
+          - --output
+          - json
+      register: provision_images
+      changed_when: false
+
+    - name: Consultar stack existente para preservar a AMI em reexecuções
+      ansible.builtin.command:
+        argv: [aws, cloudformation, describe-stacks, --stack-name, '{{ provision_stack_name }}', --region, '{{ provision_region }}', --output, json]
+      register: provision_existing_stack
+      changed_when: false
+      failed_when: >-
+        provision_existing_stack.rc != 0 and
+        not ('ValidationError' in provision_existing_stack.stderr and 'does not exist' in provision_existing_stack.stderr)
+
+    - name: Impedir atualização de stack que exige recuperação manual
+      ansible.builtin.assert:
+        that:
+          - (provision_existing_stack.stdout | from_json).Stacks[0].StackStatus in ['CREATE_COMPLETE', 'UPDATE_COMPLETE', 'UPDATE_ROLLBACK_COMPLETE']
+        fail_msg: A stack existente não está em estado estável. Consulte describe-stack-events antes de reexecutar.
+      when: provision_existing_stack.rc == 0
+
+    - name: Preservar AMI já usada salvo substituição explicitamente solicitada
+      ansible.builtin.set_fact:
+        provision_effective_image_id: >-
+          {{ provision_image_id if provision_image_id | length > 0 else
+             (((provision_existing_stack.stdout | from_json).Stacks[0].Parameters
+                | selectattr('ParameterKey', 'equalto', 'ImageId') | first).ParameterValue
+              if provision_existing_stack.rc == 0 else '') }}
+
+    - name: Escolher AMI oficial mais recente ou validar AMI explícita
+      ansible.builtin.set_fact:
+        provision_selected_image: '{{ ((provision_images.stdout | from_json).Images | selectattr("ImageId", "equalto", provision_effective_image_id) | list if provision_effective_image_id | length > 0 else (provision_images.stdout | from_json).Images | sort(attribute="CreationDate", reverse=true)) | first | default({}) }}'
+
+    - name: Exigir AMI RHEL válida
+      ansible.builtin.assert:
+        that:
+          - provision_selected_image.ImageId is defined
+        fail_msg: Nenhuma AMI oficial RHEL 9 compatível encontrada; confira região e provision_image_id.
+
+    - name: Registrar dispositivo raiz da AMI
+      ansible.builtin.set_fact:
+        provision_root_device: '{{ provision_selected_image.RootDeviceName }}'
+
+    - name: Preparar artefatos locais
+      ansible.builtin.file:
+        path: '{{ playbook_dir }}/artifacts'
+        state: directory
+        mode: '0700'
+
+    - name: Materializar template CloudFormation sem credenciais
+      ansible.builtin.copy:
+        dest: '{{ playbook_dir }}/artifacts/{{ provision_stack_name }}.template.json'
+        content: '{{ provision_template | to_nice_json }}'
+        mode: '0600'
+
+    - name: Validar template pela API AWS
+      ansible.builtin.command:
+        argv: [aws, cloudformation, validate-template, --template-body, 'file://{{ playbook_dir }}/artifacts/{{ provision_stack_name }}.template.json', --region, '{{ provision_region }}']
+      changed_when: false
+
+    - name: Criar ou atualizar somente a stack do laboratório
+      ansible.builtin.command:
+        argv:
+          - aws
+          - cloudformation
+          - deploy
+          - --template-file
+          - '{{ playbook_dir }}/artifacts/{{ provision_stack_name }}.template.json'
+          - --stack-name
+          - '{{ provision_stack_name }}'
+          - --region
+          - '{{ provision_region }}'
+          - --capabilities
+          - CAPABILITY_NAMED_IAM
+          - --no-fail-on-empty-changeset
+          - --parameter-overrides
+          - 'ImageId={{ provision_selected_image.ImageId }}'
+          - 'PublicKey={{ provision_public_key.stdout }}'
+          - 'BucketName={{ provision_effective_bucket }}'
+          - 'RestoreBucketName={{ provision_restore_bucket_name }}'
+          - 'InstanceType={{ provision_instance_type }}'
+          - --tags
+          - Project=s3-restore-lab
+          - ManagedBy=ansible-cloudformation
+      register: provision_deploy
+      changed_when: "'Successfully created/updated stack' in provision_deploy.stdout"
+      async: 3600
+      poll: 15
+
+    - name: Consultar saídas da stack
+      tags: [seed_s3]
+      ansible.builtin.command:
+        argv: [aws, cloudformation, describe-stacks, --stack-name, '{{ provision_stack_name }}', --region, '{{ provision_region }}', --output, json]
+      register: provision_stack
+      changed_when: false
+
+    - name: Indexar saídas
+      tags: [seed_s3]
+      ansible.builtin.set_fact:
+        provision_outputs: '{{ dict((provision_stack.stdout | from_json).Stacks[0].Outputs | map(attribute="OutputKey") | zip((provision_stack.stdout | from_json).Stacks[0].Outputs | map(attribute="OutputValue"))) }}'
+
+    - name: Conferir que os arquivos serão enviados ao bucket de restore
+      tags: [seed_s3]
+      ansible.builtin.assert:
+        that:
+          - provision_outputs.InfrastructureBucketName is defined
+          - provision_outputs.BucketName == provision_restore_bucket_name
+          - provision_outputs.BucketName != provision_outputs.InfrastructureBucketName
+        fail_msg: Execute o provisionamento completo para criar o bucket de restore e atualizar a stack antes de usar --tags seed_s3.
+
+    - name: Preparar dez arquivos de teste em cada prefixo sem sobrescrever versões
+      tags: [seed_s3]
+      ansible.builtin.command:
+        argv:
+          - '{{ ansible_playbook_python }}'
+          - -c
+          - |
+            import json, pathlib, subprocess, sys, tempfile
+            bucket, region, prefixes_json = sys.argv[1:]
+            prefixes = json.loads(prefixes_json)
+            def call(args):
+                result = subprocess.run(['aws'] + args + ['--region', region, '--output', 'json'],
+                                        capture_output=True, text=True)
+                if result.returncode:
+                    raise RuntimeError(result.stderr)
+                return json.loads(result.stdout or '{}')
+            assert call(['s3api', 'get-bucket-versioning', '--bucket', bucket]).get('Status') == 'Enabled', 'Bucket deve ter versionamento habilitado'
+            created = []
+            preserved = []
+            with tempfile.TemporaryDirectory(prefix='s3-restore-seed-') as directory:
+                for prefix in prefixes:
+                    prefix = prefix.rstrip('/') + '/'
+                    versions = call(['s3api', 'list-object-versions', '--bucket', bucket, '--prefix', prefix])
+                    # Não recriar objetos excluídos: preservar os cenários de restore.
+                    known = {item['Key'] for group in ['Versions', 'DeleteMarkers'] for item in versions.get(group, [])}
+                    expected = {prefix + 'files%03d.txt' % i for i in range(1, 11)}
+                    for key in sorted(expected):
+                        if key in known:
+                            preserved.append(key)
+                            continue
+                        path = pathlib.Path(directory) / 'payload.txt'
+                        path.write_text('Arquivo de teste para restore S3: ' + key + '\n', encoding='utf-8')
+                        call(['s3api', 'put-object', '--bucket', bucket, '--key', key,
+                              '--body', str(path), '--content-type', 'text/plain; charset=utf-8',
+                              '--if-none-match', '*'])
+                        created.append(key)
+                    final = call(['s3api', 'list-object-versions', '--bucket', bucket, '--prefix', prefix])
+                    content_keys = {item['Key'] for item in final.get('Versions', [])}
+                    assert expected <= content_keys, 'Arquivos sem versão de conteúdo: ' + str(sorted(expected - content_keys))
+            print(json.dumps({'bucket': bucket, 'created': created, 'preserved': preserved,
+                              'files_per_prefix': 10, 'prefixes': prefixes}))
+          - '{{ provision_outputs.BucketName }}'
+          - '{{ provision_region }}'
+          - '{{ provision_s3_prefixes | to_json }}'
+      register: provision_seed
+      changed_when: provision_seed.rc == 0 and (provision_seed.stdout | from_json).created | length > 0
+
+    - name: Mostrar resultado da preparação dos arquivos
+      tags: [seed_s3]
+      ansible.builtin.debug:
+        msg: '{{ provision_seed.stdout | from_json }}'
+
+    - name: Salvar recursos provisionados para consulta
+      ansible.builtin.copy:
+        dest: '{{ playbook_dir }}/artifacts/aws_resources.yml'
+        mode: '0600'
+        content: '{{ provision_outputs | combine({"Region": provision_region, "ImageId": provision_selected_image.ImageId, "StackName": provision_stack_name}) | to_nice_yaml }}'
+
+    - name: Salvar variáveis compatíveis com a v3 sem modificar host_vars
+      ansible.builtin.copy:
+        dest: '{{ playbook_dir }}/artifacts/restore_aws.yml'
+        mode: '0600'
+        content: >-
+          {{ {'bucket': provision_outputs.BucketName, 'prefixes': provision_s3_prefixes | map('regex_replace', '$', '/') | list,
+              'aws_region': provision_region, 'iam_role_arn': provision_outputs.RestoreRoleArn,
+              'session_name': 'aap-s3-restore', 'sts_duration_seconds': 3600} | to_nice_yaml }}
+
+    - name: Aguardar SSH da nova EC2 a partir deste executor
+      ansible.builtin.wait_for:
+        host: '{{ provision_outputs.PublicIp }}'
+        port: 22
+        search_regex: OpenSSH
+        delay: 10
+        timeout: 600
+
+    - name: Adicionar EC2 para validação real por SSH
+      ansible.builtin.add_host:
+        name: provisioned_execution_node
+        ansible_host: '{{ provision_outputs.PublicIp }}'
+        ansible_user: ec2-user
+        ansible_ssh_private_key_file: '{{ provision_private_key_path }}'
+        ansible_ssh_common_args: '-o StrictHostKeyChecking=accept-new -o UserKnownHostsFile={{ playbook_dir }}/artifacts/known_hosts'
+        provision_node_outputs: '{{ provision_outputs }}'
+        provision_node_region: '{{ provision_region }}'
+        provision_node_prefix: '{{ provision_s3_prefixes[0] }}/'
+        provision_node_public_key: '{{ provision_public_key.stdout }}'
+
+- name: Confirmar prontidão da EC2 antes de liberar instalação AAP
+  hosts: provisioned_execution_node
+  gather_facts: false
+  tasks:
+    - name: Aguardar autenticação SSH
+      ansible.builtin.wait_for_connection:
+        timeout: 300
+
+    - name: Aguardar instalação inicial da AWS CLI
+      ansible.builtin.raw: sudo cloud-init status --wait
+      register: provision_cloud_init
+      changed_when: false
+      failed_when: provision_cloud_init.rc != 0
+
+    - name: Criar usuário svc-aap para instalação e operação do AAP
+      become: true
+      ansible.builtin.user:
+        name: svc-aap
+        state: present
+        create_home: true
+        home: /home/svc-aap
+        shell: /bin/bash
+        groups: wheel
+        append: true
+
+    - name: Criar diretório SSH do svc-aap
+      become: true
+      ansible.builtin.file:
+        path: /home/svc-aap/.ssh
+        state: directory
+        owner: svc-aap
+        group: svc-aap
+        mode: '0700'
+
+    - name: Autorizar chave pública derivada da chave privada do instalador
+      become: true
+      ansible.builtin.copy:
+        dest: /home/svc-aap/.ssh/authorized_keys
+        content: |
+          {{ provision_node_public_key | trim }}
+        owner: svc-aap
+        group: svc-aap
+        mode: '0600'
+
+    - name: Configurar sudo sem senha para svc-aap com validação do sudoers
+      become: true
+      ansible.builtin.copy:
+        dest: /etc/sudoers.d/90-svc-aap
+        content: |
+          svc-aap ALL=(ALL) NOPASSWD: ALL
+        owner: root
+        group: root
+        mode: '0440'
+        validate: /usr/sbin/visudo -cf %s
+
+    - name: Restaurar contextos SELinux dos arquivos SSH
+      become: true
+      ansible.builtin.command:
+        argv: [restorecon, -RF, /home/svc-aap/.ssh]
+      changed_when: false
+
+    - name: Usar svc-aap para validar a conexão do instalador
+      ansible.builtin.set_fact:
+        ansible_user: svc-aap
+
+    - name: Encerrar conexão inicial de bootstrap
+      ansible.builtin.meta: reset_connection
+
+    - name: Validar autenticação SSH real como svc-aap
+      ansible.builtin.wait_for_connection:
+        timeout: 120
+
+    - name: Conferir RHEL 9 e sudo sem senha
+      ansible.builtin.raw: 'test "$(id -un)" = svc-aap && . /etc/os-release && test "$ID" = rhel && test "${VERSION_ID%%.*}" = 9 && sudo -n true && cat /etc/redhat-release'
+      register: provision_rhel
+      changed_when: false
+
+    - name: Validar identidade EC2, AssumeRole e leituras S3 sem divulgar tokens
+      ansible.builtin.raw: |
+        python3 - <<'PY'
+        import json, os, subprocess
+        region = {{ provision_node_region | to_json }}
+        expected_source = {{ provision_node_outputs.SourceRoleArn | to_json }}
+        target = {{ provision_node_outputs.RestoreRoleArn | to_json }}
+        bucket = {{ provision_node_outputs.BucketName | to_json }}
+        prefix = {{ provision_node_prefix | to_json }}
+        env = {k: v for k, v in os.environ.items() if not k.startswith('AWS_')}
+        env.update(AWS_CONFIG_FILE='/dev/null', AWS_SHARED_CREDENTIALS_FILE='/dev/null',
+                   AWS_DEFAULT_REGION=region, AWS_PAGER='', AWS_EC2_METADATA_DISABLED='false')
+        def call(args, credentials=None):
+            result = subprocess.run(['/usr/local/bin/aws'] + args + ['--region', region, '--output', 'json'],
+                                    env=credentials or env, capture_output=True, text=True)
+            if result.returncode:
+                raise RuntimeError(result.stderr)
+            return json.loads(result.stdout)
+        source = call(['sts', 'get-caller-identity'])['Arn']
+        assert ':assumed-role/' + expected_source.split('/')[-1] + '/' in source, source
+        role = call(['sts', 'assume-role', '--role-arn', target, '--role-session-name', 'aap-s3-restore'])
+        creds = role['Credentials']
+        session = dict(env, AWS_ACCESS_KEY_ID=creds['AccessKeyId'],
+                       AWS_SECRET_ACCESS_KEY=creds['SecretAccessKey'], AWS_SESSION_TOKEN=creds['SessionToken'])
+        assert call(['s3api', 'get-bucket-versioning', '--bucket', bucket], session)['Status'] == 'Enabled'
+        call(['s3api', 'list-object-versions', '--bucket', bucket, '--prefix', prefix,
+              '--max-keys', '1', '--no-paginate'], session)
+        print(json.dumps({'source': source, 'target': role['AssumedRoleUser']['Arn'],
+                          'bucket': bucket, 'versioning': 'Enabled', 'list_versions': 'OK'}))
+        PY
+      register: provision_role_test
+      changed_when: false
+      retries: 12
+      delay: 10
+      until: provision_role_test.rc == 0
+
+    - name: Publicar prontidão verificada
+      ansible.builtin.debug:
+        msg:
+          - 'EC2 pronta para executar o instalador do AAP: {{ ansible_host }}'
+          - '{{ provision_rhel.stdout | trim }}'
+          - '{{ provision_role_test.stdout | trim }}'
+          - 'Variáveis do restore: artifacts/restore_aws.yml; recursos: artifacts/aws_resources.yml'
+          - 'A instalação e o registro no AAP ainda devem ser executados pelo operador.'

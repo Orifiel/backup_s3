@@ -1,0 +1,51 @@
+---
+# Autenticação somente por ambiente AWS_* ou AWS_PROFILE do processo.
+# Não coloque access key / secret key neste arquivo.
+provision_region: us-east-2
+provision_stack_name: aap-s3-lab
+provision_instance_type: t3.xlarge  # 4 vCPUs / 16 GiB
+provision_root_volume_gb: 60
+provision_vpc_cidr: 10.42.0.0/16
+provision_subnet_cidr: 10.42.1.0/24
+
+# IPs autorizados do bastion/instalador e dos peers AAP, cada um com /32.
+provision_ssh_cidrs:
+  - 200.176.2.1/32
+  - 200.176.2.2/32
+  - 200.176.2.3/32
+  - 200.176.2.4/32
+  - 200.176.2.5/32
+  - 200.176.2.6/32
+  - 200.176.2.7/32
+  - 200.176.2.8/32
+  - 200.176.2.9/32
+  - 200.176.2.10/32
+  - 200.176.2.11/32
+  - 200.176.2.12/32
+  - 200.176.2.13/32
+  - 200.176.2.14/32
+  - 200.176.2.15/32
+  - 200.176.2.16/32
+  - 200.176.2.17/32
+  - 200.176.2.18/32
+  - 200.176.2.19/32
+  - 200.176.2.20/32
+provision_receptor_cidrs: '{{ provision_ssh_cidrs }}'
+
+# Importa a chave pública derivada desta chave privada no key pair da stack.
+# A privada não sai deste computador. Deve estar válida e sem passphrase.
+provision_private_key_path: '{{ playbook_dir }}/cleiton-key2.pem'
+
+# Bucket de infraestrutura: vazio gera nome formado por stack + conta + região.
+# Preservado separado do bucket que recebe os arquivos de teste.
+provision_bucket_name: ''
+# Bucket de dados da automação restore_playbook_native_v3.yml.
+provision_restore_bucket_name: s3-demo-cleiton
+# Vazio: AMI oficial RHEL 9 mais recente na primeira criação; preserva nas reexecuções.
+# Uma AMI explícita diferente pode substituir a EC2.
+provision_image_id: ''
+# Nomes de pastas sem barra final; autoriza listagem e restore apenas neste escopo.
+provision_s3_prefixes:
+  - Teste
+  - Cleiton
+  - Nicolas
