@@ -1,0 +1,60 @@
+---
+# Executar no localhost do EE antes de qualquer operacao AWS da automacao.
+- name: Validar conta recebida nas extra vars e destino preparado pelo EE
+  ansible.builtin.assert:
+    that:
+      - aws_account_id is defined
+      - aws_account_id is string
+      - aws_account_id is match('^[0-9]{12}$')
+      - lookup('ansible.builtin.env', 'AWS_EXPORT_ROLE_CREDENTIALS') == '1'
+      - lookup('ansible.builtin.env', 'AWS_TARGET_ROLE_NAME') | length > 0
+      - >-
+        lookup('ansible.builtin.env', 'AWS_ASSUMED_ROLE_ARN') ==
+        'arn:aws:iam::' ~ aws_account_id ~ ':role/' ~
+        lookup('ansible.builtin.env', 'AWS_TARGET_ROLE_NAME')
+    fail_msg: >-
+      Informe aws_account_id entre aspas nas extra vars e associe a custom
+      credential de nome da role ao EE atualizado. O destino deve coincidir.
+
+- name: Ler credenciais temporarias exportadas pelo EE
+  ansible.builtin.set_fact:
+    aws_env:
+      AWS_ACCESS_KEY_ID: "{{ lookup('ansible.builtin.env', 'AWS_ACCESS_KEY_ID') }}"
+      AWS_SECRET_ACCESS_KEY: "{{ lookup('ansible.builtin.env', 'AWS_SECRET_ACCESS_KEY') }}"
+      AWS_SESSION_TOKEN: "{{ lookup('ansible.builtin.env', 'AWS_SESSION_TOKEN') }}"
+      AWS_DEFAULT_REGION: "{{ lookup('ansible.builtin.env', 'AWS_DEFAULT_REGION') }}"
+    cacheable: false
+  no_log: true
+
+- name: Exigir credenciais temporarias e regiao antes de acessar a AWS
+  ansible.builtin.assert:
+    that:
+      - aws_env[item] | length > 0
+    fail_msg: 'Variavel {{ item }} ausente ou vazia no ambiente do EE.'
+  loop:
+    - AWS_ACCESS_KEY_ID
+    - AWS_SECRET_ACCESS_KEY
+    - AWS_SESSION_TOKEN
+    - AWS_DEFAULT_REGION
+  no_log: true
+
+- name: Consultar identidade com as credenciais exportadas pelo EE
+  amazon.aws.aws_caller_info:
+    profile: ''
+    access_key: '{{ aws_env.AWS_ACCESS_KEY_ID }}'
+    secret_key: '{{ aws_env.AWS_SECRET_ACCESS_KEY }}'
+    session_token: '{{ aws_env.AWS_SESSION_TOKEN }}'
+    region: '{{ aws_env.AWS_DEFAULT_REGION }}'
+  register: aws_identity
+  no_log: true
+
+- name: Conferir conta e role efetivas antes de continuar a automacao
+  ansible.builtin.assert:
+    that:
+      - aws_identity.account == aws_account_id
+      - >-
+        aws_identity.arn is match(
+          '^arn:aws:sts::' ~ aws_account_id ~ ':assumed-role/' ~
+          (lookup('ansible.builtin.env', 'AWS_TARGET_ROLE_NAME').split('/')[-1] | regex_escape) ~ '/'
+        )
+    fail_msg: 'A identidade AWS efetiva nao corresponde a conta e role solicitadas.'
