@@ -1,12 +1,14 @@
 file:
   template: |
     [profile aap-assume-role]
-    role_arn = {{ target_role_arn }}
+    # O EE monta role_arn com aws_account_id recebido nas extra vars do Runner.
     credential_source = Ec2InstanceMetadata
     role_session_name = {{ role_session_name }}
     duration_seconds = {{ duration_seconds }}
     region = {{ aws_region }}
 env:
+  AWS_TARGET_ROLE_NAME: '{{ target_role_name }}'
+  AWS_EXPORT_ROLE_CREDENTIALS: '1'
   AWS_CONFIG_FILE: '{{ tower.filename }}'
   AWS_SHARED_CREDENTIALS_FILE: /dev/null
   AWS_PROFILE: aap-assume-role
