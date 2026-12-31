@@ -9,4 +9,6 @@ __pycache__
 *.pem
 artifacts/
 tests
-ee-provision/ 
+ee-provision/
+share_customer/*
+context/
